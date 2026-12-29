@@ -1,19 +1,10 @@
+import concurrent.futures
 import csv
 import json
 import multiprocessing as mp
 import os
 import time
 from pathlib import Path
-
-
-def _get_safe_context():
-    # في بيئات زي Streamlit/threads، spawn أأمن من fork لو حصل تعليق؛ نجرب fork فقط لو مفيش threads حرجة
-    if os.name == "posix":
-        try:
-            return mp.get_context("fork")
-        except ValueError:
-            return mp.get_context("spawn")
-    return mp.get_context("spawn")
 
 
 def load_students(csv_path="students.csv", quarantine_path="quarantine.csv"):
@@ -52,12 +43,42 @@ def process_chunk(chunk):
     return len(chunk), passed, total_avg
 
 
+def _run_parallel_with_timeout(chunks, workers, timeout_sec=15):
+    # نجرب forkserver الأول لأنه أنضف من fork مع threads، ومع timeout عشان مفيش تعليق أبدي
+    contexts_to_try = []
+    if os.name == "posix":
+        for method in ("forkserver", "spawn"):
+            try:
+                contexts_to_try.append(mp.get_context(method))
+            except ValueError:
+                pass
+    else:
+        contexts_to_try.append(mp.get_context("spawn"))
+
+    last_err = "no_context"
+    for ctx in contexts_to_try:
+        try:
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=workers, mp_context=ctx
+            ) as ex:
+                futures = [ex.submit(process_chunk, c) for c in chunks]
+                results = [f.result(timeout=timeout_sec) for f in futures]
+            return results, f"process_pool:{ctx.get_start_method()}", None
+        except Exception as exc:
+            last_err = f"{ctx.get_start_method()}: {type(exc).__name__}: {exc}"
+
+    # Fallback فوري جوه نفس الـ process عشان الـ dashboard يرجع نتيجة وميعلّقش
+    results = [process_chunk(c) for c in chunks]
+    return results, "sequential_fallback", last_err
+
+
 def run_benchmark(
     csv_path="students.csv",
     chunk_size=10_000,
     workers=None,
     out_dir=".",
     preloaded=None,
+    timeout_sec=15,
 ):
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -83,10 +104,12 @@ def run_benchmark(
     t1 = time.perf_counter()
     if workers == 1 or len(chunks) <= 1:
         par_results = [process_chunk(c) for c in chunks]
+        mode = "single_worker"
+        fallback_reason = None
     else:
-        ctx = _get_safe_context()
-        with ctx.Pool(processes=workers) as pool:
-            par_results = pool.map(process_chunk, chunks, chunksize=1)
+        par_results, mode, fallback_reason = _run_parallel_with_timeout(
+            chunks, workers=workers, timeout_sec=timeout_sec
+        )
     par_time = time.perf_counter() - t1
 
     total_valid = sum(r[0] for r in par_results)
@@ -97,6 +120,8 @@ def run_benchmark(
     summary = {
         "workers": workers,
         "chunk_size": chunk_size,
+        "execution_mode": mode,
+        "fallback_reason": fallback_reason,
         "total_rows_seen": total_valid + len(quarantined),
         "valid_students": total_valid,
         "quarantined_count": len(quarantined),
